@@ -43,8 +43,9 @@ Verified layer-by-layer on identical prompt & initial latent noise (`seed 42`, `
   - Native 4:1 GQA FlashAttention-2 (`FusedAttentionGqa`) using BF16 WMMA for both `QK^T` and `P@V`, hardware `exp2f`, bank-conflict-free LDS, and fused `sigmoid(gate)` epilogue.
   - Fused `ZeroRmsRotary128` directly into head-major layout and fused `GateResidualZeroRmsModulate6144`.
   - Optional per-row symmetric W8A8 INT8 WMMA (`--krea2-quant int8`, `v_wmma_i32_16x16x16_iu8_w32`) on the 28 DiT blocks, saving **11.3 GiB VRAM**.
-- **Native LoRA, Img2Img & Single-File ComfyUI DiT Override:**
+- **Native LoRA, Reference Edits, Img2Img & Single-File ComfyUI DiT Override:**
   - Supports `--lora name=path.safetensors`, `/sdapi/v1/loras`, Diffusers and ComfyUI PEFT/DoRA adapters (`transformer_blocks.*` and `blocks.*` / `txtfusion.*`, verified with `krea/Krea-2-LoRA-darkbrush`, 264 targets, as well as ComfyUI-layout LoRAs), `init_image` + `strength` img2img, and CFG (`guidance_scale`) for Krea 2 Raw.
+  - Supports multi-reference image editing via `POST /v1/images/edits` (1–3 reference images, capped to `1024×1024` preserving aspect ratio, aligned to 16 px, with 3-axis Flux RoPE `t = 1 + r`).
   - Supports `--krea2-transformer /path/to/dit.safetensors` to swap only the DiT weights with any Diffusers or ComfyUI single-file checkpoint (`model.diffusion_model.*`, `diffusion_model.*`, or bare `blocks.*`) while reusing the base Qwen3-VL text encoder, tokenizer, and VAE without duplicating files.
 
 ## Build
@@ -90,7 +91,40 @@ gufo serve image \
   -i 127.0.0.1 -p 8094
 ```
 
-Compatible out of the box with [gufo-image-studio](https://github.com/accemlcc/gufo-image-studio) (`/v1/images/generations`, `/sdapi/v1/loras`, `/health`).
+### Reference Image Editing (`POST /v1/images/edits`)
+
+Pass 1–3 reference images with an edit LoRA (e.g. from the **Krea 2 Identity Edit v2 + General Edit v2** release):
+
+- **`krea2_general_edit_v2.safetensors`** — general instruction-based editing (describe the change and briefly anchor what to keep, e.g. *"Change the blue denim jacket on the wooden chair to a red leather jacket, keeping the same chair, wire hanger, lighting, and background"*).
+- **`krea2_identity_edit_v2.safetensors`** — identity-preserving editing (provide one photo of a person and place them into a new scene, pose, or outfit while keeping their likeness).
+
+```bash
+gufo serve image \
+  -m /path/to/Krea-2-Turbo \
+  --krea2-transformer /path/to/turbo.safetensors \
+  --krea2-quant bf16 \
+  --lora general_edit=/path/to/krea2_general_edit_v2.safetensors \
+  --lora identity_edit=/path/to/krea2_identity_edit_v2.safetensors \
+  -i 127.0.0.1 -p 8094
+
+curl -X POST http://127.0.0.1:8094/v1/images/edits \
+  -F "model=Krea-2-Turbo" \
+  -F "prompt=Change the blue denim jacket on the wooden chair to a red leather jacket, keeping the same chair, wire hanger, lighting, and background" \
+  -F "size=1024x1024" \
+  -F "steps=8" \
+  -F "seed=42" \
+  -F 'loras=[{"name":"general_edit","scale":1.0}]' \
+  -F "image[]=@assets/sample_denim_jacket.jpg"
+```
+
+Tips:
+- Omit `strength` (or keep `strength=1.0`) so Gufo uses semantic reference editing instead of pixel `img2img`.
+- Match the output `size` to the reference image's resolution/aspect ratio because target and reference `(y, x)` RoPE coordinates align directly.
+- Describe **only the variation** plus a short *"keeping ..."* anchor rather than re-describing unchanged elements.
+
+**Measured on `gfx1151` (`1024×1024`, 1 ref, 8 steps, BF16, `krea2_general_edit_v2`, `rank=256`):** `78.2 s` total (`lora_ms=9.8 s`, `prompt_ms=2.5 s`, `denoise_ms=65.4 s`, `vae_ms=0.6 s`).
+
+Compatible out of the box with [gufo-image-studio](https://github.com/accemlcc/gufo-image-studio) (`/v1/images/generations`, `/v1/images/edits`, `/sdapi/v1/loras`, `/health`).
 
 ## License
 
