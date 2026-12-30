@@ -34,11 +34,14 @@ struct ModelOptions {
   std::filesystem::path transformer_override;
 };
 
+inline constexpr int kMaxReferenceImages = 3;
+
 Image DecodeImage(std::span<const std::uint8_t> bytes);
 std::vector<std::uint8_t> EncodePng(const Image& image);
 Image ResizeImage(const Image& image, int width, int height);
 std::uint64_t InitialNoiseSeed(std::uint64_t seed,
-                               const Image* init_image = nullptr);
+                               const Image* init_image = nullptr,
+                               std::span<const Image> references = {});
 
 /// Development observer; tensors are FP32 views of the actual BF16/FP32 tensors.
 struct Observer {
@@ -59,7 +62,7 @@ void ValidateRequest(const Request& request);
 float ResolveGuidance(const Request& request, bool is_distilled);
 
 inline constexpr ext::ImageCapabilities kCapabilities{
-    .edits = false,
+    .edits = true,
     .transparent_background = false,
     .guidance = true,
     .image_to_image = true,

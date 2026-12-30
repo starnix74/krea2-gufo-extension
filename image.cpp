@@ -56,35 +56,53 @@ std::vector<Filter> LanczosFilters(int input, int output) {
   return result;
 }
 
-std::uint64_t HashSeed(std::span<const std::uint8_t> domain, std::uint64_t seed,
-                       const Image& image) {
+}  // namespace
+
+std::uint64_t InitialNoiseSeed(std::uint64_t seed, const Image* init_image,
+                               std::span<const Image> references) {
+  if (!init_image && references.empty())
+    return seed;
   crypto::Sha256Hasher hash;
-  hash.Update(domain);
   const auto append = [&](std::uint64_t value) {
     std::array<std::uint8_t, 8> bytes{};
     for (int i = 0; i < 8; ++i)
       bytes[i] = static_cast<std::uint8_t>(value >> (8 * i));
     hash.Update(bytes);
   };
-  append(seed);
-  CheckImage(image);
-  append(image.width);
-  append(image.height);
-  hash.Update(image.rgba);
+  if (references.empty()) {
+    constexpr std::uint8_t domain[] = "Krea-2 img2img noise v1";
+    hash.Update(domain);
+    append(seed);
+    CheckImage(*init_image);
+    append(init_image->width);
+    append(init_image->height);
+    hash.Update(init_image->rgba);
+  } else {
+    constexpr std::uint8_t domain[] = "Krea-2 edit noise v1";
+    hash.Update(domain);
+    append(seed);
+    append(references.size());
+    for (const auto& ref : references) {
+      CheckImage(ref);
+      append(ref.width);
+      append(ref.height);
+      hash.Update(ref.rgba);
+    }
+    if (init_image) {
+      append(1);
+      CheckImage(*init_image);
+      append(init_image->width);
+      append(init_image->height);
+      hash.Update(init_image->rgba);
+    } else {
+      append(0);
+    }
+  }
   const auto digest = hash.Finish();
   std::uint64_t result = 0;
   for (int i = 0; i < 8; ++i)
     result |= static_cast<std::uint64_t>(digest[i]) << (8 * i);
   return result;
-}
-
-}  // namespace
-
-std::uint64_t InitialNoiseSeed(std::uint64_t seed, const Image* init_image) {
-  if (!init_image)
-    return seed;
-  constexpr std::uint8_t domain[] = "Krea-2 img2img noise v1";
-  return HashSeed(domain, seed, *init_image);
 }
 
 Image DecodeImage(std::span<const std::uint8_t> bytes) {
@@ -171,10 +189,10 @@ void ValidateRequest(const Request& request) {
         "side, and at most 4.5 megapixels");
   if (request.steps != 0 && (request.steps < 1 || request.steps > 100))
     throw std::invalid_argument("Krea 2 steps must be between 1 and 100");
-  if (!request.images.empty())
-    throw std::invalid_argument(
-        "Krea 2 does not support reference edit images; use init_image for "
-        "img2img");
+  if (request.images.size() > kMaxReferenceImages)
+    throw std::invalid_argument("Krea 2 supports at most 3 reference images");
+  for (const auto& image : request.images)
+    CheckImage(image);
   if (request.loras.size() > 16)
     throw std::invalid_argument("image requests apply at most 16 LoRAs");
   for (std::size_t i = 0; i < request.loras.size(); ++i) {

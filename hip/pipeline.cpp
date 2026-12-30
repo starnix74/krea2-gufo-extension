@@ -251,47 +251,81 @@ Matrix FuseAndProjectText(Runtime& rt, const EncodedPrompt& encoded,
   return txt;
 }
 
-// Build 3-axis Flux-style RoPE table [text_len + grid_h*grid_w, 128] (cos, sin pairs)
-// with axes_dims_rope=[32, 48, 48], rope_theta=1000.0 in FP64 -> FP32.
-Matrix BuildDitRope(Runtime& rt, int text_len, int grid_h, int grid_w) {
+struct Coord3 {
+  int t{0};
+  int y{0};
+  int x{0};
+};
+
+Image PrepareEditRefForVae(const Image& raw) {
+  constexpr std::uint64_t kMaxRefPixels = 1024ULL * 1024ULL;
+  int w = raw.width;
+  int h = raw.height;
+  const std::uint64_t pixels = static_cast<std::uint64_t>(w) * h;
+  if (pixels > kMaxRefPixels) {
+    const double scale =
+        std::sqrt(static_cast<double>(kMaxRefPixels) / pixels);
+    w = std::max(16, static_cast<int>(std::floor(w * scale)));
+    h = std::max(16, static_cast<int>(std::floor(h * scale)));
+  }
+  w = std::max(16, (w / 16) * 16);
+  h = std::max(16, (h / 16) * 16);
+  if (w == raw.width && h == raw.height)
+    return raw;
+  return ResizeImage(raw, w, h);
+}
+
+// Build 3-axis Flux-style RoPE table [text_len + grid_h*grid_w + ref_len, 128]
+// (cos, sin pairs) with axes_dims_rope=[32, 48, 48], rope_theta=1000.0 in
+// FP64 -> FP32. Reference image r uses coordinate (1 + r, y, x).
+Matrix BuildDitRope(Runtime& rt, int text_len, int grid_h, int grid_w,
+                    std::span<const Coord3> ref_coords = {}) {
   const int img_len = grid_h * grid_w;
-  const int total_rows = text_len + img_len;
+  const int ref_len = static_cast<int>(ref_coords.size());
+  const int total_rows = text_len + img_len + ref_len;
   std::vector<float> rope(static_cast<std::size_t>(total_rows) * 128);
 
   // Precompute inverse frequencies in FP64 matching FluxPosEmbed.
+  std::array<double, 16> inv_freq_t{};
+  for (int p = 0; p < 16; ++p)
+    inv_freq_t[p] = 1.0 / std::pow(1000.0, static_cast<double>(p) / 16.0);
   std::array<double, 24> inv_freq_hw{};
   for (int p = 0; p < 24; ++p)
     inv_freq_hw[p] = 1.0 / std::pow(1000.0, static_cast<double>(p) / 24.0);
 
   for (int row = 0; row < total_rows; ++row) {
     float* dst = rope.data() + static_cast<std::size_t>(row) * 128;
-    // Axis 0 (dims 0..31 -> 16 pairs): always pos = 0 -> cos=1, sin=0.
-    for (int p = 0; p < 16; ++p) {
-      dst[p * 2] = 1.0F;
-      dst[p * 2 + 1] = 0.0F;
-    }
-    if (row < text_len) {
-      // Text tokens sit at origin (0, 0, 0).
-      for (int p = 16; p < 64; ++p) {
-        dst[p * 2] = 1.0F;
-        dst[p * 2 + 1] = 0.0F;
-      }
-    } else {
+    double t = 0.0;
+    double y = 0.0;
+    double x = 0.0;
+    if (row >= text_len && row < text_len + img_len) {
       const int idx = row - text_len;
-      const double y = static_cast<double>(idx / grid_w);
-      const double x = static_cast<double>(idx % grid_w);
-      // Axis 1 (dims 32..79 -> pairs 16..39): y
-      for (int p = 0; p < 24; ++p) {
-        const double angle = y * inv_freq_hw[p];
-        dst[(16 + p) * 2] = static_cast<float>(std::cos(angle));
-        dst[(16 + p) * 2 + 1] = static_cast<float>(std::sin(angle));
-      }
-      // Axis 2 (dims 80..127 -> pairs 40..63): x
-      for (int p = 0; p < 24; ++p) {
-        const double angle = x * inv_freq_hw[p];
-        dst[(40 + p) * 2] = static_cast<float>(std::cos(angle));
-        dst[(40 + p) * 2 + 1] = static_cast<float>(std::sin(angle));
-      }
+      y = static_cast<double>(idx / grid_w);
+      x = static_cast<double>(idx % grid_w);
+    } else if (row >= text_len + img_len) {
+      const auto& c = ref_coords[static_cast<std::size_t>(row - text_len - img_len)];
+      t = static_cast<double>(c.t);
+      y = static_cast<double>(c.y);
+      x = static_cast<double>(c.x);
+    }
+
+    // Axis 0 (dims 0..31 -> pairs 0..15): t
+    for (int p = 0; p < 16; ++p) {
+      const double angle = t * inv_freq_t[p];
+      dst[p * 2] = static_cast<float>(std::cos(angle));
+      dst[p * 2 + 1] = static_cast<float>(std::sin(angle));
+    }
+    // Axis 1 (dims 32..79 -> pairs 16..39): y
+    for (int p = 0; p < 24; ++p) {
+      const double angle = y * inv_freq_hw[p];
+      dst[(16 + p) * 2] = static_cast<float>(std::cos(angle));
+      dst[(16 + p) * 2 + 1] = static_cast<float>(std::sin(angle));
+    }
+    // Axis 2 (dims 80..127 -> pairs 40..63): x
+    for (int p = 0; p < 24; ++p) {
+      const double angle = x * inv_freq_hw[p];
+      dst[(40 + p) * 2] = static_cast<float>(std::cos(angle));
+      dst[(40 + p) * 2 + 1] = static_cast<float>(std::sin(angle));
     }
   }
   return rt.UploadFloat(rope, total_rows, 128);
@@ -324,7 +358,8 @@ struct DiffusionContext {
 
 Matrix DenoiseStep(Runtime& rt, const Weights& weights,
                    const DiffusionContext& ctx, const Matrix& latents,
-                   float sigma, int step, const CancellationCheck& cancelled,
+                   const Matrix* ref_latents, float sigma, int step,
+                   const CancellationCheck& cancelled,
                    const Observer& observer) {
   const int text_len = ctx.text_features.rows;
   const int img_len = latents.rows;
@@ -334,7 +369,10 @@ Matrix DenoiseStep(Runtime& rt, const Weights& weights,
       rt.Linear(rt.Activate(temb, Activation::kGeluTanh),
                 "transformer.time_mod_proj");
 
-  auto img_emb = rt.Linear(latents, "transformer.img_in");
+  const Matrix all_latents = (ref_latents && ref_latents->data)
+                                 ? Concat(rt, {latents, *ref_latents})
+                                 : latents;
+  auto img_emb = rt.Linear(all_latents, "transformer.img_in");
   auto h = Concat(rt, {ctx.text_features, img_emb});
   if (step == 0)
     rt.Observe(observer, "dit.step0.input", h);
@@ -683,22 +721,47 @@ Result Model::Generate(const Request& request,
                                  negative_observer);
     }
 
-    // 2. Run Krea2TextFusion + Krea2TextProjection ONCE per prompt (cached!).
+    // 2. Encode reference images for edit conditioning (if any).
+    std::vector<Image> prepped_refs;
+    Matrix ref_latents;
+    std::vector<Coord3> ref_coords;
+    if (!request.images.empty()) {
+      std::vector<Matrix> ref_mats;
+      prepped_refs.reserve(request.images.size());
+      ref_mats.reserve(request.images.size());
+      for (std::size_t r = 0; r < request.images.size(); ++r) {
+        auto prepped = PrepareEditRefForVae(request.images[r]);
+        const int rh = prepped.height / 16;
+        const int rw = prepped.width / 16;
+        ref_mats.push_back(EncodeVae(rt, impl_->weights, prepped, cancelled,
+                                     Prefixed(observer,
+                                              "ref." + std::to_string(r) + ".")));
+        for (int y = 0; y < rh; ++y)
+          for (int x = 0; x < rw; ++x)
+            ref_coords.push_back({1 + static_cast<int>(r), y, x});
+        prepped_refs.push_back(std::move(prepped));
+      }
+      ref_latents = rt.Concat(ref_mats);
+    }
+
+    // 3. Run Krea2TextFusion + Krea2TextProjection ONCE per prompt (cached!).
     DiffusionContext ctx;
     ctx.text_features = FuseAndProjectText(rt, encoded, cancelled, observer);
-    ctx.rope = BuildDitRope(rt, ctx.text_features.rows, grid_h, grid_w);
+    ctx.rope = BuildDitRope(rt, ctx.text_features.rows, grid_h, grid_w,
+                            ref_coords);
 
     std::optional<DiffusionContext> neg_ctx;
     if (guided) {
       DiffusionContext nctx;
       nctx.text_features =
           FuseAndProjectText(rt, *neg_encoded, cancelled, negative_observer);
-      nctx.rope = BuildDitRope(rt, nctx.text_features.rows, grid_h, grid_w);
+      nctx.rope = BuildDitRope(rt, nctx.text_features.rows, grid_h, grid_w,
+                               ref_coords);
       neg_ctx = std::move(nctx);
       neg_encoded.reset();
     }
 
-    // 3. Optional img2img VAE encoding
+    // 4. Optional img2img VAE encoding
     const bool img2img = request.init_image && request.strength < 1.0;
     std::optional<Image> init_image;
     Matrix init_latent;
@@ -711,7 +774,7 @@ Result Model::Generate(const Request& request,
     rt.Synchronize();
     result.metrics.prompt_ms = Milliseconds(start);
 
-    // 4. Prepare initial noise
+    // 5. Prepare initial noise
     Matrix latent;
     const std::size_t latent_elems = static_cast<std::size_t>(img_tokens) * 64;
     if (!external_noise.empty()) {
@@ -720,7 +783,7 @@ Result Model::Generate(const Request& request,
       latent = rt.Upload(external_noise, img_tokens, 64);
     } else {
       std::mt19937_64 rng(InitialNoiseSeed(
-          request.seed, init_image ? &*init_image : nullptr));
+          request.seed, init_image ? &*init_image : nullptr, prepped_refs));
       std::normal_distribution<float> normal(0.0F, 1.0F);
       std::vector<float> noise(latent_elems);
       for (float& value : noise)
@@ -729,7 +792,7 @@ Result Model::Generate(const Request& request,
     }
     rt.Observe(observer, "noise", latent);
 
-    // 5. Denoising loop (FlowMatchEulerDiscreteScheduler)
+    // 6. Denoising loop (FlowMatchEulerDiscreteScheduler)
     const auto denoise_start = Clock::now();
     const auto sigmas =
         sampling().DenoiseSigmas(steps, request.strength, img_tokens);
@@ -741,13 +804,14 @@ Result Model::Generate(const Request& request,
       rt.Observe(observer, "init.latent", latent);
     }
 
+    const Matrix* step_ref = ref_latents.data ? &ref_latents : nullptr;
     for (int step = 0; step < run_steps; ++step) {
-      auto velocity = DenoiseStep(rt, impl_->weights, ctx, latent, sigmas[step],
-                                  step, cancelled, observer);
+      auto velocity = DenoiseStep(rt, impl_->weights, ctx, latent, step_ref,
+                                  sigmas[step], step, cancelled, observer);
       if (guided) {
         const auto neg_vel =
-            DenoiseStep(rt, impl_->weights, *neg_ctx, latent, sigmas[step],
-                        step, cancelled, negative_observer);
+            DenoiseStep(rt, impl_->weights, *neg_ctx, latent, step_ref,
+                        sigmas[step], step, cancelled, negative_observer);
         velocity = rt.Guidance(velocity, neg_vel, guidance);
       }
       latent = rt.Euler(latent, velocity, sigmas[step + 1] - sigmas[step]);
